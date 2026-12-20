@@ -291,3 +291,18 @@ footer small { font-size: 9px; }
   dd { text-align: left; }
   .danger-zone { align-items: flex-start; flex-direction: column; }
 }
+
+/* Tabulation scorecards remain usable on narrow screens. */
+.tab-round h4 { margin: 20px 0 10px; }
+.tab-round .criteria-list > div { flex-wrap: wrap; gap: 8px; }
+.tab-round .criteria-list input:first-child { flex: 1 1 160px; min-width: 0; }
+.tab-round .tab-weight { width: 76px; }
+.tab-details { margin-top: 16px; padding: 12px; border: 1px solid var(--line); }
+.tab-details summary { cursor: pointer; font-weight: 650; }
+.tab-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); align-items: end; gap: 12px; margin: 12px 0; }
+.tab-fields label, .tab-judge { display: grid; gap: 6px; font-size: 12px; font-weight: 600; }
+.tab-progress { display: grid; gap: 8px; margin: 18px 0; font-size: 12px; }
+.tab-progress progress { width: 100%; accent-color: var(--green); }
+.tab-judge { max-width: 340px; margin-bottom: 12px; }
+.score-table input { min-width: 80px; width: 100%; }
+.score-table th[scope="row"] { min-width: 120px; text-align: left; }

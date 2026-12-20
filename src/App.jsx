@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { normalizeRound, roundProgress, scoreKey, recordScore, transitionRound } from './tabulation.js';
 
 const STORAGE_KEY = 'pageant-index-latest-v1';
 
@@ -146,6 +147,7 @@ function usePersistentState() {
   const update = (updater, activityText) => {
     setData((current) => {
       const next = typeof updater === 'function' ? updater(current) : updater;
+      if (next === current) return current;
       const stamped = activityText
         ? {
             ...next,
@@ -427,25 +429,86 @@ function Voting({ data, update }) {
   );
 }
 
+function ResultTable({ results }) {
+  return <div className="table-wrap top-gap-small"><table><thead><tr><th>Rank</th><th>Candidate</th><th>Weighted score / 100</th></tr></thead>
+    <tbody>{results.map(row => <tr key={row.candidate}><td>{row.rank}{row.tied ? ' (tie)' : ''}</td><td>{row.name}</td><td>{row.score.toFixed(6)}</td></tr>)}</tbody>
+  </table></div>;
+}
+
+function TabulationRound({ tab: raw, data, update }) {
+  const tab = normalizeRound(raw);
+  const [judge, setJudge] = useState(0);
+  const progress = roundProgress(tab);
+  const isDraft = tab.status === 'Draft';
+  const canScore = tab.status === 'Open for scoring' && !tab.locked && !tab.certified;
+  const editionName = data.editions.find(e => e.id === tab.editionId)?.name || 'Unknown edition';
+  const change = (transform, note) => update(state => {
+    const current = normalizeRound(state.tabulation.find(t => t.id === tab.id));
+    const next = transform(current);
+    if (current === next) return state;
+    return { ...state, tabulation: state.tabulation.map(t => t.id === tab.id ? next : t) };
+  }, note);
+  const config = (patch) => change(current => current.status === 'Draft' ? { ...current, ...patch } : current, 'Round configuration updated: ' + tab.round);
+  const action = (name) => change(current => transitionRound(current, name), tab.round + ': ' + name + ' (local prototype).');
+  const changeCriterion = (index, field, value) => config({ criteria: tab.criteria.map((c, i) => i === index ? { ...c, [field]: value } : c) });
+  const activeJudge = Math.min(judge, tab.judges - 1);
+  const candidateName = i => tab.candidateNames?.[i]?.trim() || 'Candidate ' + (i + 1);
+  return <article className="panel tab-round top-gap">
+    <div className="record-title-line"><div><h3>{tab.round}</h3><p>{editionName} · {tab.judges} judges · {tab.candidates} candidates</p></div><Badge tone={tab.certified ? 'good' : tab.locked ? 'gold' : 'neutral'}>{tab.status}</Badge></div>
+    {raw.scoringVersion !== 1 && raw.locked && <p className="policy-note">Previous demo lock or certification had no score evidence and has been reset for review.</p>}
+    <h4>Scoring criteria</h4>
+    <div className="criteria-list">
+      {tab.criteria.map((criterion, i) => <div key={i}>
+        {isDraft ? <><input aria-label={'Criterion ' + (i + 1) + ' name'} value={criterion.name} onChange={e => changeCriterion(i,'name',e.target.value)} />
+          <input className="tab-weight" aria-label={'Criterion ' + (i + 1) + ' weight'} type="number" min="1" max="100" step="1" value={criterion.weight || ''} onChange={e => changeCriterion(i,'weight',Number(e.target.value))} />
+          <span>%</span><Button kind="ghost" disabled={tab.criteria.length === 1} onClick={() => config({ criteria: tab.criteria.filter((_, k) => k !== i) })}>Remove</Button></> : <><span>{criterion.name}</span><strong>{criterion.weight}%</strong></>}
+      </div>)}
+    </div>
+    {isDraft && <Button kind="secondary" disabled={tab.criteria.length >= 20} onClick={() => config({ criteria: [...tab.criteria,{ name:'',weight:0 }] })}>Add criterion</Button>}
+    <div className="weight-total">Total weight <strong>{tab.criteria.reduce((sum,c) => sum+c.weight,0)}%</strong></div>
+    {isDraft && <details className="tab-details"><summary>Configure judges and candidate roster</summary>
+      <div className="tab-fields">
+        <label>Judges (1–100)<input type="number" min="1" max="100" value={tab.judges} onChange={e => { const value=Number(e.target.value); if(Number.isInteger(value)&&value>=1&&value<=100) config({judges:value}); }} /></label>
+        <label>Candidates (1–100)<input type="number" min="1" max="100" value={tab.candidates} onChange={e => { const value=Number(e.target.value); if(Number.isInteger(value)&&value>=1&&value<=100) config({candidates:value}); }} /></label>
+      </div>
+      <div className="tab-fields">{Array.from({length:tab.candidates},(_,i) => <label key={i}>Candidate {i+1}<input value={tab.candidateNames?.[i] || ''} placeholder={candidateName(i)} onChange={e => config({candidateNames:{...tab.candidateNames,[i]:e.target.value}})} /></label>)}</div>
+    </details>}
+    <div className="tab-progress" role="status"><strong>{progress.entered} of {progress.expected} scores recorded</strong><progress value={progress.entered} max={progress.expected || 1}/><span>{progress.valid ? progress.complete ? 'All scores complete' : progress.missing + ' missing scores' : 'Enter unique criteria and positive whole-number weights totaling 100%.'}</span></div>
+    {canScore && <>
+      <label className="tab-judge">Scorecard – select judge <select value={activeJudge} onChange={e => setJudge(Number(e.target.value))}>{Array.from({length:tab.judges},(_,i) => <option key={i} value={i}>Judge {i+1}</option>)}</select></label>
+      <p className="micro">Scores must be 0–100, with up to two decimal places. Blank means missing. This is an admin simulation, not authenticated judge access.</p>
+      <div className="table-wrap"><table className="score-table"><thead><tr><th>Candidate</th>{tab.criteria.map((c,i) => <th key={i}>{c.name} ({c.weight}%)</th>)}</tr></thead>
+        <tbody>{Array.from({length:tab.candidates},(_,c) => <tr key={c}><th scope="row">{candidateName(c)}</th>{tab.criteria.map((criterion,k) => <td key={k}><input type="number" min="0" max="100" step="0.01" inputMode="decimal" aria-label={'Judge '+(activeJudge+1)+', '+candidateName(c)+', '+criterion.name} value={tab.scores[scoreKey(activeJudge,c,k)] ?? ''} onChange={e => { const value=e.target.value; change(current => recordScore(current,activeJudge,c,k,value),'Score edited: '+tab.round+' / Judge '+(activeJudge+1)+' / '+candidateName(c)+' / '+criterion.name); }} /></td>)}</tr>)}</tbody></table></div>
+    </>}
+    {tab.results && <><h4>Locked results</h4><ResultTable results={tab.results}/><p className="micro">Scores average all judges’ weighted totals. Equal exact totals share a rank; no automatic tie-break is imposed. A tie-breaking policy is not implemented; these demo results retain shared ranks.</p></>}
+    <div className="actions wrap top-gap-small">
+      {isDraft && <Button disabled={!progress.valid} onClick={() => action('open')}>Open scoring</Button>}
+      {canScore && <Button disabled={!progress.complete} onClick={() => action('lock')}>Lock round</Button>}
+      {tab.locked && !tab.certified && <><Button kind="secondary" onClick={() => action('unlock')}>Unlock for correction</Button><Button onClick={() => action('certify')}>Certify result</Button></>}
+      {tab.certified && !tab.published && <Button onClick={() => action('publish')}>Publish demo results</Button>}
+      {tab.published && <Badge tone="good">Published in local public preview</Badge>}
+    </div>
+  </article>;
+}
+
 function Tabulation({ data, update }) {
-  const patch = (id, changes, note) => update((state) => ({ ...state, tabulation: state.tabulation.map((t) => t.id === id ? { ...t, ...changes } : t) }), note);
-  return (
-    <>
-      <SectionHeader title="Official Tabulation" description="Configure criteria, rounds, judges, score completeness, locks and certification. Production computation will later move to authoritative server-side services." />
-      {data.tabulation.map((tab) => (
-        <div className="panel" key={tab.id}>
-          <div className="record-title-line"><div><h3>{tab.round}</h3><p>{tab.judges} judges · {tab.candidates} candidates</p></div><Badge tone={tab.certified ? 'good' : tab.locked ? 'gold' : 'neutral'}>{tab.certified ? 'Certified' : tab.locked ? 'Locked' : tab.status}</Badge></div>
-          <div className="criteria-list">{tab.criteria.map((criterion) => <div key={criterion.name}><span>{criterion.name}</span><strong>{criterion.weight}%</strong></div>)}</div>
-          <div className="weight-total">Total weight <strong>{tab.criteria.reduce((sum, c) => sum + c.weight, 0)}%</strong></div>
-          <div className="actions wrap top-gap-small">
-            <Button kind="secondary" onClick={() => patch(tab.id, { status: 'Open for scoring' }, `${tab.round} opened for judge scoring.`)}>Open scoring</Button>
-            <Button onClick={() => patch(tab.id, { locked: !tab.locked }, `${tab.round} ${tab.locked ? 'unlocked' : 'locked'}.`)}>{tab.locked ? 'Unlock round' : 'Lock round'}</Button>
-            <Button kind="ghost" disabled={!tab.locked} onClick={() => patch(tab.id, { certified: true, status: 'Certified' }, `${tab.round} certified in prototype.`)}>Certify result</Button>
-          </div>
-        </div>
-      ))}
-    </>
-  );
+  const [editionId, setEditionId] = useState(data.editions[0]?.id || '');
+  const [title,setTitle] = useState('');
+  const create = event => {
+    event.preventDefault();
+    if (!title.trim() || !data.editions.some(e => e.id === editionId)) return;
+    update(state => ({ ...state, tabulation: [...state.tabulation, normalizeRound({ id: crypto.randomUUID(), editionId, round:title.trim(), judges:3,candidates:5,criteria:[{name:'Overall performance',weight:100}] })] }), 'Tabulation round created: '+title.trim());
+    setTitle('');
+  };
+  return <>
+    <SectionHeader title="Official Tabulation" description="Configure rounds, enter complete judge scorecards, lock results, certify and publish. All computation and records are simulated locally." />
+    <form className="tab-fields" onSubmit={create}>
+      <label>Edition<select value={editionId} onChange={e => setEditionId(e.target.value)}>{data.editions.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>
+      <label>Round name<input required value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Finals" /></label>
+      <Button type="submit" disabled={!editionId || !title.trim()}>Create round</Button>
+    </form>
+    {data.tabulation.map(tab => <TabulationRound key={tab.id} tab={tab} data={data} update={update}/>)}
+  </>;
 }
 
 function Credentials({ data, update }) {
@@ -554,12 +617,14 @@ function PublicApp({ data, onAdmin }) {
   const [query, setQuery] = useState('');
   const visible = useMemo(() => data.profiles.filter((profile) => `${profile.name} ${profile.role} ${profile.country} ${profile.edition}`.toLowerCase().includes(query.toLowerCase())), [data.profiles, query]);
   const liveVote = data.voting.find((v) => v.status === 'Live');
+  const publishedRounds = data.tabulation.map(normalizeRound).filter(t => t.published && t.certified && t.results);
   return (
     <div className="public-shell">
-      <header className="public-header"><div className="public-brand">PAGEANT INDEX</div><nav><a href="#index">Index</a><a href="#vote">Vote</a><a href="#credential">Credential</a><button onClick={onAdmin}>Admin</button></nav></header>
+      <header className="public-header"><div className="public-brand">PAGEANT INDEX</div><nav><a href="#index">Index</a><a href="#vote">Vote</a><a href="#results">Results</a><a href="#credential">Credential</a><button onClick={onAdmin}>Admin</button></nav></header>
       <section className="hero"><div><h1>The Global Index<br />of Pageantry.</h1><p>A trusted record of the people, organizations, pageants, titles, professionals and relationships that shape the industry.</p><div className="hero-actions"><a className="button button-primary" href="#index">Search the Index</a><a className="text-link" href="#credential">Apply to be Indexed</a></div></div><div className="hero-index"><span>INDEX</span><span>VOTE</span><span>TABULATE</span><span>CREDENTIAL</span></div></section>
       <section className="public-section" id="index"><div className="public-section-head"><div><h2>Search Pageant Index</h2><p>Public access is open. Inclusion in the Index remains credentialed and evidence-based.</p></div><input className="public-search" placeholder="Search name, role, edition or country" value={query} onChange={(e) => setQuery(e.target.value)} /></div><div className="directory">{visible.map((profile) => <article key={profile.id}><div className="avatar large">{profile.name.slice(0, 1)}</div><h3>{profile.name}</h3><p>{profile.role} · {profile.country}</p><div className="badge-row"><Badge tone="good">Indexed</Badge>{profile.organizationConfirmed && <Badge tone="gold">Organization Confirmed</Badge>}{profile.identityVerified && <Badge tone="good">Identity Verified</Badge>}</div><small>{profile.id}</small></article>)}</div></section>
       <section className="public-section alternate" id="vote"><div className="public-section-head"><div><h2>Official Voting</h2><p>Organization-authorized voting connected directly to permanent Pageant Index edition records.</p></div></div>{liveVote ? <div className="public-feature"><div><Badge tone="good">LIVE</Badge><h3>{liveVote.title}</h3><p>{liveVote.model} voting · {liveVote.totalVotes} votes recorded in this local prototype.</p></div><Button>Open voting</Button></div> : <Empty>No public voting campaign is live right now.</Empty>}</section>
+      <section className="public-section" id="results"><div className="public-section-head"><div><h2>Tabulation results</h2><p>Certified and published rounds in this local demonstration. These are not official live event records.</p></div></div>{publishedRounds.length ? publishedRounds.map(round => <article className="panel top-gap-small" key={round.id}><h3>{data.editions.find(e => e.id === round.editionId)?.name || 'Edition'} · {round.round}</h3><ResultTable results={round.results}/></article>) : <Empty>No results published in this prototype.</Empty>}</section>
       <section className="public-section" id="credential"><div className="credential-promo"><div><h2>Apply to be Indexed.</h2><p>Eligible pageant professionals and organizations can submit supporting documents for review. After eligibility approval, the indexing and credential fee includes the official profile, permanent Pageant Index ID and NFC Tap ID Card.</p><p className="fine">Payment does not guarantee eligibility, verification or confirmation of claims.</p></div><div className="mini-card"><strong>PAGEANT INDEX</strong><span>NFC TAP ID</span><b>PI · VERIFIED LIVE PROFILE</b></div></div></section>
       <section className="public-section alternate"><div className="public-section-head"><div><h2>Indexed Privileges</h2><p>Show, scan or tap an active Pageant Index credential to access offers from participating partners. Privileges vary by partner, location and availability.</p></div></div><div className="directory">{data.partners.filter((p) => p.active).map((partner) => <article key={partner.id}><small>{partner.category}</small><h3>{partner.name}</h3><p><strong>Indexed:</strong> {partner.indexedOffer}</p><p><strong>Elite:</strong> {partner.eliteOffer}</p></article>)}</div></section>
       <footer><strong>PAGEANT INDEX</strong><span>The Global Index of Pageantry.</span><small>Frontend prototype · no production backend connected.</small></footer>
